@@ -55,8 +55,8 @@ class Trainer(Stateful):
     job_config: JobConfig
     parallel_dims: ParallelDims
 
-    tokenizer: DeepSeekV3Tokenizer
     dataloader: BaseDataLoader
+    tokenizer: DeepSeekV3Tokenizer
     model_parts: list[torch.nn.Module]
     loss_fn: LossFunction
     optimizers: OptimizersContainer
@@ -272,3 +272,108 @@ class Trainer(Stateful):
             etp=parallelism_config.expert_tensor_parallel_degree,
             world_size=world_size,
         )
+
+    def train_step(
+            self, data_iterator:Iterable[tuple[dict[str, torch.Tensor], torch.Tensor]]
+    ):
+        self.optimizers.zero_grad()
+        lr = self.lr_schedulers.schedulers[0].get_last_lr()[0]
+        # Keep these variables local to shorten the code as these are the major variables that are used in the traning loop.
+        parallel_dims = self.parallel_dims
+
+        
+
+    @record
+    def train(self):
+        job_config = self.job_config
+        self.checkpointer.load(step=job_config.checkpoint.load_step)
+        logger.info(f"Training starts at step {self.step + 1}")
+
+        with (
+            maybe_enable_profiling(
+                job_config.profiling,
+                global_step = self.step,
+                base_folder=job_config.job.dump_folder,
+                leaf_folder = "",
+            ) as torch_profiler,
+            maybe_enable_memory_snapshot(
+                job_config=profiling,
+                global_step = self.step,
+                base_folder = job_config.job.dump_folder,
+                leaf_folder = "",
+            ) as memory_profiler,
+        ):
+            data_iterator = self.batch_generator(self.dataloader)
+            while self.should_continue_training():
+                self.step += 1
+                self.gc_handler.run(self.step)
+                try:
+                    self.train_step(data_iterator)
+                except DataLoaderExhaustedError:
+                    logger.step, last_step = (self.step == job_config.training.steps)
+                    break
+
+                self.checkpointer.save(
+                    self.step, last_step=(self.step == job_config.training.steps)
+                )
+                # signal the profiler that next profiling step has started
+                if torch_profiler:
+                    torch_profiler.step()
+                if memory_profiler:
+                    memory_profiler.step()
+
+                # reduce timeout after first train step for faster signal (assuming lazy init and compilation are finished)
+                if self.step == 1:
+                    dist_utils.set_pg_timeouts(
+                        timeout=timedelta(
+                            seconds=job_config.comm.train_timeout_seconds
+                        ),
+                        parallel_dims=self.parallel_dims,
+                    )
+
+        if torch.distributed.get_rank() == 0:
+            logger.info("Sleeping 2 seconds for other ranks to complete")
+            time.sleep(2)
+            logger.info("Training completed")                
+
+
+def _arm_successful_shutdown_watchdog(timeout_seconds: int = 30) -> None:
+    logger.info(
+        "Arming post-training shutdown watchdog (SIGALRM) for {} seconds",
+        timeout_seconds,
+    )
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.alarm(timeout_seconds)
+
+
+def _shutdown_after_successful_training(trainer: Trainer) -> None:
+    # Arm the watchdog before any close/destroy work begins so it can cover
+    # WandB/checkpoint cleanup, process-group teardown, and any later interpreter shutdown hang.  Uses SIGALRM+SIG_DFL so the kernel terminates the process regardless of GIL state or Python finalization.
+    # If the process exits normally before the timeout, the kernel discards the pending alarm automatically.
+    _arm_successful_shutdown_watchdog()
+    trainer.close()
+
+    if torch.distributed.is_initialized():
+        torch.distributed.destroy_process_group()
+        logger.info("Process group destroyed")
+
+
+
+if __name__ == "__main__":
+    # Read the name of the config from the environment variable, and load the config.
+    CONFIG_NAME = os.environ.get("TORCHFEATHER_CONFIG", None)
+    if CONFIG_NAME is None:
+        raise ValueError("TORCHFEATHER_CONFIG environment variable is not set")
+
+    trainer: Trainer | None = None
+    try:
+        config = get_config(CONFIG_NAME)
+        config.job.dump_folder = f"./outputs/{CONFIG_NAME}"
+        trainer = Trainer(config)
+        trainer.train()
+    except Exception:
+        if trainer:
+            trainer.close()
+        raise
+    else:
+        _shutdown_after_successful_training(trainer)
